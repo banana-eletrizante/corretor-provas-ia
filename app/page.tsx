@@ -15,7 +15,7 @@ type HistoryItem = {
 };
 
 const LETTERS: Letter[] = ['A', 'B', 'C', 'D', 'E'];
-const STORAGE_KEY = 'corretor-provas-v1';
+const STORAGE_KEY = 'corretor-provas-v2';
 
 function loadStorage() {
   if (typeof window === 'undefined') return null;
@@ -37,6 +37,31 @@ function saveStorage(data: {
   } catch {}
 }
 
+/** Reduz a foto para caber na API de visão */
+async function compressImage(dataUrl: string, maxSide = 1280, quality = 0.72): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      let { width, height } = img;
+      const scale = Math.min(1, maxSide / Math.max(width, height));
+      width = Math.round(width * scale);
+      height = Math.round(height * scale);
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(dataUrl);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 export default function Home() {
   const [mode, setMode] = useState<Mode>('setup');
   const [numQuestions, setNumQuestions] = useState(10);
@@ -49,13 +74,14 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [torchOn, setTorchOn] = useState(false);
   const [ready, setReady] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiStatus, setAiStatus] = useState('');
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const trackRef = useRef<MediaStreamTrack | null>(null);
 
-  // Carrega gabarito e histórico salvos
   useEffect(() => {
     const data = loadStorage();
     if (data) {
@@ -66,7 +92,6 @@ export default function Home() {
     setReady(true);
   }, []);
 
-  // Persiste mudanças
   useEffect(() => {
     if (!ready) return;
     saveStorage({ numQuestions, gabarito, history });
@@ -87,33 +112,28 @@ export default function Home() {
   const startCamera = useCallback(async () => {
     setError(null);
     try {
-      // Preferência: câmera traseira
-      const constraints: MediaStreamConstraints = {
+      const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
           width: { ideal: 1920 },
           height: { ideal: 1080 },
         },
         audio: false,
-      };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      });
       streamRef.current = stream;
-      const track = stream.getVideoTracks()[0];
-      trackRef.current = track;
-
+      trackRef.current = stream.getVideoTracks()[0];
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
         await videoRef.current.play();
       }
       setCameraOn(true);
     } catch (e: any) {
-      console.error(e);
       if (e?.name === 'NotAllowedError') {
-        setError('Permissão da câmera negada. Ative nas configurações do navegador e recarregue.');
+        setError('Permissão da câmera negada. Ative nas configurações do navegador.');
       } else if (e?.name === 'NotFoundError') {
-        setError('Nenhuma câmera encontrada neste dispositivo.');
+        setError('Nenhuma câmera encontrada.');
       } else {
-        setError('Não foi possível abrir a câmera. Use HTTPS e um navegador recente.');
+        setError('Não foi possível abrir a câmera.');
       }
     }
   }, []);
@@ -123,7 +143,7 @@ export default function Home() {
     if (!track) return;
     const caps = track.getCapabilities?.() as any;
     if (!caps?.torch) {
-      setError('Lanterna não disponível neste dispositivo.');
+      setError('Lanterna não disponível neste aparelho.');
       return;
     }
     try {
@@ -166,15 +186,51 @@ export default function Home() {
     });
   };
 
+  const runAiGrade = async (dataUrl: string) => {
+    setAiLoading(true);
+    setAiStatus('Comprimindo imagem…');
+    setError(null);
+    try {
+      const compressed = await compressImage(dataUrl);
+      setAiStatus('Analisando com IA NVIDIA…');
+      const res = await fetch('/api/grade', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image: compressed,
+          numQuestions,
+          letters: LETTERS,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Falha na correção por IA');
+      }
+      const mapped = (data.answers as (string | null)[]).map((a) =>
+        a && LETTERS.includes(a as Letter) ? (a as Letter) : null
+      );
+      // pad/truncate
+      while (mapped.length < numQuestions) mapped.push(null);
+      setStudentAnswers(mapped.slice(0, numQuestions));
+      setAiStatus('IA preencheu as respostas — revise se precisar');
+    } catch (e: any) {
+      setError(e?.message || 'Erro ao chamar a IA. Você pode marcar manualmente.');
+      setAiStatus('');
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
   const goToScan = () => {
     setError(null);
     setCapturedImage(null);
     setStudentAnswers(Array(numQuestions).fill(null));
+    setAiStatus('');
     setMode('scan');
     startCamera();
   };
 
-  const capture = () => {
+  const capture = async () => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas || !cameraOn) return;
@@ -184,10 +240,12 @@ export default function Home() {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.drawImage(video, 0, 0);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
     setCapturedImage(dataUrl);
     stopCamera();
     setMode('mark');
+    // dispara IA em paralelo
+    runAiGrade(dataUrl);
   };
 
   const results = gabarito.map((correct, i) => {
@@ -203,9 +261,7 @@ export default function Home() {
   const answeredCount = studentAnswers.filter((a) => a !== null).length;
   const correctCount = results.filter((r) => r.isCorrect).length;
   const score =
-    answeredCount === 0
-      ? 0
-      : Math.round((correctCount / numQuestions) * 100);
+    numQuestions === 0 ? 0 : Math.round((correctCount / numQuestions) * 100);
 
   const finish = () => {
     const item: HistoryItem = {
@@ -229,14 +285,13 @@ export default function Home() {
     setStudentName('');
     setCapturedImage(null);
     setStudentAnswers(Array(numQuestions).fill(null));
+    setAiStatus('');
     setMode('scan');
     startCamera();
   };
 
   const clearHistory = () => {
-    if (confirm('Apagar todo o histórico de correções?')) {
-      setHistory([]);
-    }
+    if (confirm('Apagar todo o histórico de correções?')) setHistory([]);
   };
 
   if (!ready) {
@@ -261,10 +316,10 @@ export default function Home() {
     >
       <header style={{ textAlign: 'center', paddingTop: 4 }}>
         <h1 style={{ fontSize: 20, fontWeight: 800, letterSpacing: '-0.02em', color: '#7dd3fc' }}>
-          Corretor de Provas
+          Corretor de Provas IA
         </h1>
         <p style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
-          Gabarito · Câmera · Correção rápida
+          NVIDIA Vision · Gabarito · Câmera
         </p>
       </header>
 
@@ -297,7 +352,6 @@ export default function Home() {
         </div>
       )}
 
-      {/* —— SETUP —— */}
       {mode === 'setup' && (
         <section className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 16, flex: 1 }}>
           <div>
@@ -331,9 +385,7 @@ export default function Home() {
           </div>
 
           <div>
-            <p style={{ fontSize: 13, color: '#94a3b8', marginBottom: 10 }}>
-              Gabarito (respostas corretas)
-            </p>
+            <p style={{ fontSize: 13, color: '#94a3b8', marginBottom: 10 }}>Gabarito (respostas corretas)</p>
             <div
               style={{
                 display: 'grid',
@@ -402,7 +454,12 @@ export default function Home() {
                       <div style={{ fontWeight: 600 }}>{h.name}</div>
                       <div style={{ color: '#64748b', fontSize: 11 }}>{h.at}</div>
                     </div>
-                    <div style={{ fontWeight: 800, color: h.score >= 70 ? '#4ade80' : h.score >= 50 ? '#fbbf24' : '#f87171' }}>
+                    <div
+                      style={{
+                        fontWeight: 800,
+                        color: h.score >= 70 ? '#4ade80' : h.score >= 50 ? '#fbbf24' : '#f87171',
+                      }}
+                    >
                       {h.score}%
                     </div>
                   </div>
@@ -412,12 +469,11 @@ export default function Home() {
           )}
 
           <p style={{ fontSize: 11, color: '#475569', textAlign: 'center', lineHeight: 1.5, marginTop: 'auto' }}>
-            Dica: posicione a prova com boa luz. Depois da foto você marca rapidamente o que o aluno respondeu — o app compara com o gabarito.
+            Após capturar, a IA NVIDIA lê as marcações e preenche as respostas. Você pode corrigir qualquer questão antes de ver o resultado.
           </p>
         </section>
       )}
 
-      {/* —— SCAN (câmera) —— */}
       {mode === 'scan' && (
         <section className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1 }}>
           <div>
@@ -501,7 +557,6 @@ export default function Home() {
                 padding: '14px 0',
                 fontSize: 18,
               }}
-              title="Lanterna"
             >
               🔦
             </button>
@@ -516,13 +571,12 @@ export default function Home() {
                 fontSize: 16,
               }}
             >
-              Capturar
+              Capturar + IA
             </button>
           </div>
         </section>
       )}
 
-      {/* —— MARK (marcar respostas do aluno olhando a foto) —— */}
       {mode === 'mark' && (
         <section className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1 }}>
           {capturedImage && (
@@ -531,7 +585,7 @@ export default function Home() {
               alt="Prova"
               style={{
                 width: '100%',
-                maxHeight: 160,
+                maxHeight: 140,
                 objectFit: 'contain',
                 borderRadius: 12,
                 background: '#000',
@@ -540,9 +594,41 @@ export default function Home() {
             />
           )}
 
+          {aiLoading && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                background: '#0c4a6e',
+                color: '#e0f2fe',
+                padding: '12px 14px',
+                borderRadius: 12,
+                fontSize: 13,
+              }}
+            >
+              <div
+                style={{
+                  width: 18,
+                  height: 18,
+                  border: '2px solid #7dd3fc',
+                  borderTopColor: 'transparent',
+                  borderRadius: '50%',
+                  animation: 'spin 0.7s linear infinite',
+                  flexShrink: 0,
+                }}
+              />
+              {aiStatus || 'Analisando…'}
+            </div>
+          )}
+
+          {!aiLoading && aiStatus && (
+            <p style={{ fontSize: 12, color: '#4ade80' }}>{aiStatus}</p>
+          )}
+
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
             <p style={{ fontSize: 14, fontWeight: 600 }}>
-              {studentName.trim() || 'Aluno'} — marque as respostas
+              {studentName.trim() || 'Aluno'} — respostas
             </p>
             <span style={{ fontSize: 12, color: '#64748b' }}>
               {answeredCount}/{numQuestions}
@@ -573,6 +659,7 @@ export default function Home() {
                         key={l}
                         type="button"
                         onClick={() => setStudentAnswer(idx, l)}
+                        disabled={aiLoading}
                         style={{
                           flex: 1,
                           padding: '12px 0',
@@ -596,6 +683,7 @@ export default function Home() {
             <button
               onClick={() => {
                 setCapturedImage(null);
+                setAiStatus('');
                 setMode('scan');
                 startCamera();
               }}
@@ -605,7 +693,7 @@ export default function Home() {
             </button>
             <button
               onClick={finish}
-              disabled={answeredCount === 0}
+              disabled={aiLoading || answeredCount === 0}
               style={{
                 flex: 2,
                 background: 'linear-gradient(135deg, #0ea5e9, #0369a1)',
@@ -620,7 +708,6 @@ export default function Home() {
         </section>
       )}
 
-      {/* —— RESULT —— */}
       {mode === 'result' && (
         <section className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1 }}>
           <div
