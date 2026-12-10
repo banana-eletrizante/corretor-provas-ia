@@ -31,29 +31,48 @@ function collectText(message: any): string {
   return parts.join('\n');
 }
 
+function allMatches(text: string, re: RegExp): RegExpExecArray[] {
+  const out: RegExpExecArray[] = [];
+  const flags = re.flags.includes('g') ? re.flags : re.flags + 'g';
+  const r = new RegExp(re.source, flags);
+  let m: RegExpExecArray | null;
+  while ((m = r.exec(text)) !== null) {
+    out.push(m);
+    if (!r.global) break;
+  }
+  return out;
+}
+
 function extractJsonArray(text: string, n: number): (string | null)[] | null {
   if (!text) return null;
 
-  // Prefer fenced ```json ... ```
-  const fences = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
-  for (const f of fences.reverse()) {
-    const inner = f[1].trim();
+  const fences = allMatches(text, /```(?:json)?\s*([\s\S]*?)```/gi);
+  for (let i = fences.length - 1; i >= 0; i--) {
+    const inner = fences[i][1].trim();
     try {
       const parsed = JSON.parse(inner);
       if (Array.isArray(parsed)) return padArray(parsed, n);
     } catch {}
   }
 
-  // Any [...] that looks like answers
-  const arrays = [...text.matchAll(/\[[\s\S]*?\]/g)];
-  for (const a of arrays.reverse()) {
+  const arrays = allMatches(text, /\[[^\[\]]{0,400}\]/g);
+  for (let i = arrays.length - 1; i >= 0; i--) {
     try {
-      const parsed = JSON.parse(a[0]);
+      const parsed = JSON.parse(arrays[i][0]);
       if (Array.isArray(parsed) && parsed.length > 0) return padArray(parsed, n);
     } catch {}
   }
 
-  // Line patterns: 1. A | Q1: B | 1) C | Questão 1 - D
+  // Nested/longer arrays
+  const start = text.lastIndexOf('[');
+  const end = text.lastIndexOf(']');
+  if (start >= 0 && end > start) {
+    try {
+      const parsed = JSON.parse(text.slice(start, end + 1));
+      if (Array.isArray(parsed) && parsed.length > 0) return padArray(parsed, n);
+    } catch {}
+  }
+
   const map = new Map<number, string>();
   const lineRe =
     /(?:quest[aã]o\s*)?(\d{1,2})\s*[\):.\-–—]\s*(?:resposta\s*[:=]?\s*)?([A-Ea-e]|null|n\/?a|\?|-)/gi;
@@ -68,7 +87,6 @@ function extractJsonArray(text: string, n: number): (string | null)[] | null {
     return out;
   }
 
-  // Compact: answers: A, C, null, B
   const compact = text.match(
     /(?:answers|respostas|array)\s*[:=]\s*([A-Ea-enull,\s"'\[\]]{3,})/i
   );
