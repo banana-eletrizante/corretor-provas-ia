@@ -1,32 +1,28 @@
-# Corretor de Provas IA
+# Corretor de Provas
 
-Site mobile-first para correção de provas de múltipla escolha usando a câmera do celular.
+App mobile para corrigir provas de múltipla escolha com a câmera do celular.
 
-## Funcionalidades
+**URL pública:** https://corretor-provas-ia.vercel.app
 
-- **Gabarito configurável**: defina o número de questões e a resposta correta de cada uma (A–E).
-- **Acesso à câmera**: abre a câmera traseira no celular, com guia visual para enquadrar a prova.
-- **Captura + resultado**: tira a foto e mostra nota percentual + lista questão a questão (acerto/erro).
-- **Nome do aluno** (opcional) para anotar na correção.
+## Fluxo
 
-> **Nota sobre a IA**: a versão atual simula a leitura das respostas do aluno para demonstrar o fluxo completo. Em produção, a detecção de marcações pode usar visão computacional (OpenCV.js), OCR (Tesseract) ou modelos de visão (GPT-4o, Gemini, etc.).
+1. Configure o gabarito (quantidade de questões + respostas A–E). Fica salvo no aparelho.
+2. Abra a câmera, enquadre a prova e capture.
+3. Olhando a foto, marque rapidamente o que o aluno respondeu (botões grandes).
+4. Veja a nota e o detalhamento questão a questão.
+5. Vá para o próximo aluno sem reconfigurar o gabarito.
+
+Histórico das últimas 50 correções fica no `localStorage` do navegador.
 
 ## Stack
 
-- Next.js 14 (App Router)
-- TypeScript
-- Câmera via `getUserMedia`
-- Deploy pronto para Vercel
+- Next.js 14 + React 18
+- Câmera via `getUserMedia` (HTTPS obrigatório — ok no Vercel)
+- Deploy automático no Vercel a cada push em `main`
 
-## Desenvolvimento local
+## Local
 
 ```bash
 npm install
 npm run dev
 ```
-
-Abra `http://localhost:3000` (no celular use o IP da máquina na mesma rede).
-
-## Deploy
-
-Conecte o repositório no Vercel — cada push em `main` publica automaticamente.

@@ -2,9 +2,14 @@ import type { Metadata, Viewport } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Corretor de Provas IA',
-  description: 'Escaneie provas com a câmera do celular e corrija automaticamente com gabarito de múltipla escolha.',
+  title: 'Corretor de Provas',
+  description: 'Escaneie provas pelo celular, defina o gabarito e corrija na hora.',
   manifest: '/manifest.json',
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: 'black-translucent',
+    title: 'Corretor',
+  },
 };
 
 export const viewport: Viewport = {
@@ -12,16 +17,16 @@ export const viewport: Viewport = {
   initialScale: 1,
   maximumScale: 1,
   userScalable: false,
-  themeColor: '#0f172a',
+  themeColor: '#0b1220',
+  viewportFit: 'cover',
 };
 
-export default function RootLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
+export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="pt-BR">
+      <head>
+        <link rel="apple-touch-icon" href="/icon.png" />
+      </head>
       <body>{children}</body>
     </html>
   );

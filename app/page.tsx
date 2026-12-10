@@ -2,147 +2,250 @@
 
 import { useState, useRef, useEffect, useCallback } from 'react';
 
-type QuestionResult = {
-  number: number;
-  studentAnswer: string | null;
-  correctAnswer: string;
-  isCorrect: boolean | null;
+type Mode = 'setup' | 'scan' | 'mark' | 'result';
+type Letter = 'A' | 'B' | 'C' | 'D' | 'E';
+
+type HistoryItem = {
+  id: string;
+  name: string;
+  score: number;
+  correct: number;
+  total: number;
+  at: string;
 };
 
-type Mode = 'setup' | 'scan' | 'result';
+const LETTERS: Letter[] = ['A', 'B', 'C', 'D', 'E'];
+const STORAGE_KEY = 'corretor-provas-v1';
+
+function loadStorage() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStorage(data: {
+  numQuestions: number;
+  gabarito: Letter[];
+  history: HistoryItem[];
+}) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  } catch {}
+}
 
 export default function Home() {
   const [mode, setMode] = useState<Mode>('setup');
   const [numQuestions, setNumQuestions] = useState(10);
-  const [gabarito, setGabarito] = useState<string[]>(Array(10).fill('A'));
+  const [gabarito, setGabarito] = useState<Letter[]>(Array(10).fill('A') as Letter[]);
+  const [studentAnswers, setStudentAnswers] = useState<(Letter | null)[]>(Array(10).fill(null));
+  const [studentName, setStudentName] = useState('');
   const [cameraOn, setCameraOn] = useState(false);
   const [capturedImage, setCapturedImage] = useState<string | null>(null);
-  const [results, setResults] = useState<QuestionResult[] | null>(null);
-  const [processing, setProcessing] = useState(false);
-  const [studentName, setStudentName] = useState('');
+  const [history, setHistory] = useState<HistoryItem[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [torchOn, setTorchOn] = useState(false);
+  const [ready, setReady] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const trackRef = useRef<MediaStreamTrack | null>(null);
 
-  const startCamera = useCallback(async () => {
-    setError(null);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-        audio: false,
-      });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-      }
-      setCameraOn(true);
-    } catch (e) {
-      setError('Não foi possível acessar a câmera. Verifique as permissões do navegador.');
-      console.error(e);
+  // Carrega gabarito e histórico salvos
+  useEffect(() => {
+    const data = loadStorage();
+    if (data) {
+      if (data.numQuestions) setNumQuestions(data.numQuestions);
+      if (data.gabarito?.length) setGabarito(data.gabarito);
+      if (data.history) setHistory(data.history);
     }
+    setReady(true);
   }, []);
+
+  // Persiste mudanças
+  useEffect(() => {
+    if (!ready) return;
+    saveStorage({ numQuestions, gabarito, history });
+  }, [numQuestions, gabarito, history, ready]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    trackRef.current = null;
     setCameraOn(false);
+    setTorchOn(false);
   }, []);
 
-  useEffect(() => {
-    return () => stopCamera();
-  }, [stopCamera]);
+  useEffect(() => () => stopCamera(), [stopCamera]);
+
+  const startCamera = useCallback(async () => {
+    setError(null);
+    try {
+      // Preferência: câmera traseira
+      const constraints: MediaStreamConstraints = {
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
+        audio: false,
+      };
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      streamRef.current = stream;
+      const track = stream.getVideoTracks()[0];
+      trackRef.current = track;
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+      }
+      setCameraOn(true);
+    } catch (e: any) {
+      console.error(e);
+      if (e?.name === 'NotAllowedError') {
+        setError('Permissão da câmera negada. Ative nas configurações do navegador e recarregue.');
+      } else if (e?.name === 'NotFoundError') {
+        setError('Nenhuma câmera encontrada neste dispositivo.');
+      } else {
+        setError('Não foi possível abrir a câmera. Use HTTPS e um navegador recente.');
+      }
+    }
+  }, []);
+
+  const toggleTorch = async () => {
+    const track = trackRef.current;
+    if (!track) return;
+    const caps = track.getCapabilities?.() as any;
+    if (!caps?.torch) {
+      setError('Lanterna não disponível neste dispositivo.');
+      return;
+    }
+    try {
+      await track.applyConstraints({ advanced: [{ torch: !torchOn }] } as any);
+      setTorchOn((v) => !v);
+      setError(null);
+    } catch {
+      setError('Não foi possível controlar a lanterna.');
+    }
+  };
 
   const handleNumChange = (n: number) => {
-    const val = Math.max(1, Math.min(50, n));
+    const val = Math.max(1, Math.min(40, n || 1));
     setNumQuestions(val);
     setGabarito((prev) => {
-      const next = [...prev];
+      const next = [...prev] as Letter[];
       while (next.length < val) next.push('A');
+      return next.slice(0, val);
+    });
+    setStudentAnswers((prev) => {
+      const next = [...prev];
+      while (next.length < val) next.push(null);
       return next.slice(0, val);
     });
   };
 
-  const setAnswer = (idx: number, letter: string) => {
+  const setGabaritoAnswer = (idx: number, letter: Letter) => {
     setGabarito((prev) => {
+      const next = [...prev] as Letter[];
+      next[idx] = letter;
+      return next;
+    });
+  };
+
+  const setStudentAnswer = (idx: number, letter: Letter) => {
+    setStudentAnswers((prev) => {
       const next = [...prev];
       next[idx] = letter;
       return next;
     });
   };
 
-  const capture = () => {
-    if (!videoRef.current || !canvasRef.current) return;
-    const video = videoRef.current;
-    const canvas = canvasRef.current;
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
-    setCapturedImage(dataUrl);
-    stopCamera();
-    setMode('result');
-    // Simula processamento (em produção: OCR + detecção de marcações ou chamada a API de visão)
-    processImage(dataUrl);
-  };
-
-  const processImage = async (_dataUrl: string) => {
-    setProcessing(true);
-    setError(null);
-    // Simulação de detecção de respostas (placeholder para visão computacional / IA)
-    // Em versão completa: usar OpenCV.js, Tesseract ou API de visão (ex: GPT-4o / Gemini Vision)
-    await new Promise((r) => setTimeout(r, 1800));
-
-    const letters = ['A', 'B', 'C', 'D', 'E'];
-    const simulated: QuestionResult[] = gabarito.map((correct, i) => {
-      // Simula ~70% de acerto aleatório para demo
-      const student =
-        Math.random() > 0.3
-          ? correct
-          : letters[Math.floor(Math.random() * letters.length)];
-      return {
-        number: i + 1,
-        studentAnswer: student,
-        correctAnswer: correct,
-        isCorrect: student === correct,
-      };
-    });
-    setResults(simulated);
-    setProcessing(false);
-  };
-
-  const score =
-    results && results.length
-      ? Math.round(
-          (results.filter((r) => r.isCorrect).length / results.length) * 100
-        )
-      : 0;
-
-  const reset = () => {
-    setCapturedImage(null);
-    setResults(null);
-    setMode('setup');
-    setStudentName('');
-  };
-
   const goToScan = () => {
-    if (gabarito.some((g) => !g)) {
-      setError('Preencha todas as respostas do gabarito.');
-      return;
-    }
+    setError(null);
+    setCapturedImage(null);
+    setStudentAnswers(Array(numQuestions).fill(null));
     setMode('scan');
     startCamera();
   };
+
+  const capture = () => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas || !cameraOn) return;
+
+    canvas.width = video.videoWidth || 1280;
+    canvas.height = video.videoHeight || 720;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    setCapturedImage(dataUrl);
+    stopCamera();
+    setMode('mark');
+  };
+
+  const results = gabarito.map((correct, i) => {
+    const student = studentAnswers[i];
+    return {
+      number: i + 1,
+      student,
+      correct,
+      isCorrect: student !== null && student === correct,
+    };
+  });
+
+  const answeredCount = studentAnswers.filter((a) => a !== null).length;
+  const correctCount = results.filter((r) => r.isCorrect).length;
+  const score =
+    answeredCount === 0
+      ? 0
+      : Math.round((correctCount / numQuestions) * 100);
+
+  const finish = () => {
+    const item: HistoryItem = {
+      id: Date.now().toString(36),
+      name: studentName.trim() || 'Sem nome',
+      score,
+      correct: correctCount,
+      total: numQuestions,
+      at: new Date().toLocaleString('pt-BR', {
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      }),
+    };
+    setHistory((h) => [item, ...h].slice(0, 50));
+    setMode('result');
+  };
+
+  const nextStudent = () => {
+    setStudentName('');
+    setCapturedImage(null);
+    setStudentAnswers(Array(numQuestions).fill(null));
+    setMode('scan');
+    startCamera();
+  };
+
+  const clearHistory = () => {
+    if (confirm('Apagar todo o histórico de correções?')) {
+      setHistory([]);
+    }
+  };
+
+  if (!ready) {
+    return (
+      <main style={{ minHeight: '100dvh', display: 'grid', placeItems: 'center' }}>
+        <div style={{ color: '#64748b' }}>Carregando…</div>
+      </main>
+    );
+  }
 
   return (
     <main
@@ -152,84 +255,101 @@ export default function Home() {
         flexDirection: 'column',
         maxWidth: 480,
         margin: '0 auto',
-        padding: '16px',
-        gap: 16,
+        padding: '12px 16px calc(16px + env(safe-area-inset-bottom))',
+        gap: 14,
       }}
     >
-      <header style={{ textAlign: 'center', paddingTop: 8 }}>
-        <h1 style={{ fontSize: 22, fontWeight: 700, color: '#38bdf8' }}>
-          Corretor de Provas IA
+      <header style={{ textAlign: 'center', paddingTop: 4 }}>
+        <h1 style={{ fontSize: 20, fontWeight: 800, letterSpacing: '-0.02em', color: '#7dd3fc' }}>
+          Corretor de Provas
         </h1>
-        <p style={{ fontSize: 13, color: '#94a3b8', marginTop: 4 }}>
-          Escaneie a prova · Gabarito · Resultado automático
+        <p style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
+          Gabarito · Câmera · Correção rápida
         </p>
       </header>
 
       {error && (
         <div
+          className="fade-in"
           style={{
-            background: '#7f1d1d',
+            background: '#450a0a',
             color: '#fecaca',
             padding: '12px 14px',
             borderRadius: 12,
-            fontSize: 14,
+            fontSize: 13,
+            lineHeight: 1.4,
           }}
         >
           {error}
+          <button
+            onClick={() => setError(null)}
+            style={{
+              display: 'block',
+              marginTop: 8,
+              background: 'transparent',
+              color: '#fca5a5',
+              fontSize: 12,
+              padding: 0,
+            }}
+          >
+            Fechar
+          </button>
         </div>
       )}
 
+      {/* —— SETUP —— */}
       {mode === 'setup' && (
-        <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <section className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 16, flex: 1 }}>
           <div>
-            <label style={{ fontSize: 14, color: '#94a3b8', display: 'block', marginBottom: 6 }}>
-              Nome do aluno (opcional)
-            </label>
-            <input
-              type="text"
-              value={studentName}
-              onChange={(e) => setStudentName(e.target.value)}
-              placeholder="Ex: João Silva"
-              style={{ width: '100%' }}
-            />
-          </div>
-
-          <div>
-            <label style={{ fontSize: 14, color: '#94a3b8', display: 'block', marginBottom: 6 }}>
+            <label style={{ fontSize: 13, color: '#94a3b8', display: 'block', marginBottom: 6 }}>
               Quantidade de questões
             </label>
-            <input
-              type="number"
-              min={1}
-              max={50}
-              value={numQuestions}
-              onChange={(e) => handleNumChange(Number(e.target.value))}
-              style={{ width: '100%' }}
-            />
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <button
+                type="button"
+                onClick={() => handleNumChange(numQuestions - 1)}
+                style={{ width: 48, height: 48, background: '#1e293b', color: '#e2e8f0', fontSize: 22 }}
+              >
+                −
+              </button>
+              <input
+                type="number"
+                min={1}
+                max={40}
+                value={numQuestions}
+                onChange={(e) => handleNumChange(Number(e.target.value))}
+                style={{ textAlign: 'center', fontWeight: 700, fontSize: 18 }}
+              />
+              <button
+                type="button"
+                onClick={() => handleNumChange(numQuestions + 1)}
+                style={{ width: 48, height: 48, background: '#1e293b', color: '#e2e8f0', fontSize: 22 }}
+              >
+                +
+              </button>
+            </div>
           </div>
 
           <div>
-            <p style={{ fontSize: 14, color: '#94a3b8', marginBottom: 10 }}>
+            <p style={{ fontSize: 13, color: '#94a3b8', marginBottom: 10 }}>
               Gabarito (respostas corretas)
             </p>
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fill, minmax(70px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fill, minmax(64px, 1fr))',
                 gap: 8,
               }}
             >
               {gabarito.map((ans, idx) => (
                 <div key={idx} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <span style={{ fontSize: 12, color: '#64748b', textAlign: 'center' }}>
-                    Q{idx + 1}
-                  </span>
+                  <span style={{ fontSize: 11, color: '#64748b', textAlign: 'center' }}>Q{idx + 1}</span>
                   <select
                     value={ans}
-                    onChange={(e) => setAnswer(idx, e.target.value)}
-                    style={{ textAlign: 'center', padding: '10px 4px' }}
+                    onChange={(e) => setGabaritoAnswer(idx, e.target.value as Letter)}
+                    style={{ textAlign: 'center', padding: '12px 4px', fontWeight: 700 }}
                   >
-                    {['A', 'B', 'C', 'D', 'E'].map((l) => (
+                    {LETTERS.map((l) => (
                       <option key={l} value={l}>
                         {l}
                       </option>
@@ -243,44 +363,94 @@ export default function Home() {
           <button
             onClick={goToScan}
             style={{
-              background: 'linear-gradient(135deg, #0ea5e9, #0284c7)',
+              background: 'linear-gradient(135deg, #0ea5e9, #0369a1)',
               color: 'white',
               padding: '16px',
               fontSize: 17,
-              marginTop: 8,
+              marginTop: 4,
             }}
           >
-            Abrir câmera e escanear prova
+            Começar a escanear provas
           </button>
 
-          <p style={{ fontSize: 12, color: '#64748b', textAlign: 'center', lineHeight: 1.5 }}>
-            Dica: posicione a prova em boa iluminação, sem reflexos. O app usa a câmera traseira quando disponível.
+          {history.length > 0 && (
+            <div style={{ marginTop: 8 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                <p style={{ fontSize: 13, color: '#94a3b8' }}>Últimas correções</p>
+                <button
+                  onClick={clearHistory}
+                  style={{ background: 'transparent', color: '#64748b', fontSize: 12, padding: 4 }}
+                >
+                  Limpar
+                </button>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 180, overflowY: 'auto' }}>
+                {history.map((h) => (
+                  <div
+                    key={h.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      background: '#111827',
+                      borderRadius: 10,
+                      padding: '10px 12px',
+                      fontSize: 13,
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 600 }}>{h.name}</div>
+                      <div style={{ color: '#64748b', fontSize: 11 }}>{h.at}</div>
+                    </div>
+                    <div style={{ fontWeight: 800, color: h.score >= 70 ? '#4ade80' : h.score >= 50 ? '#fbbf24' : '#f87171' }}>
+                      {h.score}%
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <p style={{ fontSize: 11, color: '#475569', textAlign: 'center', lineHeight: 1.5, marginTop: 'auto' }}>
+            Dica: posicione a prova com boa luz. Depois da foto você marca rapidamente o que o aluno respondeu — o app compara com o gabarito.
           </p>
         </section>
       )}
 
+      {/* —— SCAN (câmera) —— */}
       {mode === 'scan' && (
-        <section style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1 }}>
+        <section className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1 }}>
+          <div>
+            <label style={{ fontSize: 13, color: '#94a3b8', display: 'block', marginBottom: 6 }}>
+              Nome do aluno (opcional)
+            </label>
+            <input
+              type="text"
+              value={studentName}
+              onChange={(e) => setStudentName(e.target.value)}
+              placeholder="Ex: Maria Souza"
+              autoComplete="off"
+            />
+          </div>
+
           <div
             style={{
               position: 'relative',
               width: '100%',
-              aspectRatio: '3/4',
+              aspectRatio: '3 / 4',
               background: '#000',
               borderRadius: 16,
               overflow: 'hidden',
-              border: '2px solid #334155',
+              border: '2px solid #1e293b',
+              flexShrink: 0,
             }}
           >
             <video
               ref={videoRef}
               playsInline
               muted
-              style={{
-                width: '100%',
-                height: '100%',
-                objectFit: 'cover',
-              }}
+              autoPlay
+              style={{ width: '100%', height: '100%', objectFit: 'cover' }}
             />
             {!cameraOn && (
               <div
@@ -290,19 +460,19 @@ export default function Home() {
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  background: '#1e293b',
+                  background: '#0f172a',
                   color: '#94a3b8',
+                  fontSize: 14,
                 }}
               >
-                Iniciando câmera...
+                Abrindo câmera…
               </div>
             )}
-            {/* Guia visual */}
             <div
               style={{
                 position: 'absolute',
-                inset: 24,
-                border: '2px dashed rgba(56, 189, 248, 0.6)',
+                inset: 20,
+                border: '2px dashed rgba(125, 211, 252, 0.55)',
                 borderRadius: 12,
                 pointerEvents: 'none',
               }}
@@ -311,143 +481,224 @@ export default function Home() {
 
           <canvas ref={canvasRef} style={{ display: 'none' }} />
 
-          <div style={{ display: 'flex', gap: 10 }}>
+          <div style={{ display: 'flex', gap: 8 }}>
             <button
               onClick={() => {
                 stopCamera();
                 setMode('setup');
               }}
-              style={{
-                flex: 1,
-                background: '#334155',
-                color: '#e2e8f0',
-                padding: '14px',
-              }}
+              style={{ flex: 1, background: '#1e293b', color: '#e2e8f0', padding: '14px' }}
             >
               Voltar
+            </button>
+            <button
+              onClick={toggleTorch}
+              disabled={!cameraOn}
+              style={{
+                width: 52,
+                background: torchOn ? '#fbbf24' : '#1e293b',
+                color: torchOn ? '#0f172a' : '#e2e8f0',
+                padding: '14px 0',
+                fontSize: 18,
+              }}
+              title="Lanterna"
+            >
+              🔦
             </button>
             <button
               onClick={capture}
               disabled={!cameraOn}
               style={{
                 flex: 2,
-                background: 'linear-gradient(135deg, #22c55e, #16a34a)',
+                background: 'linear-gradient(135deg, #22c55e, #15803d)',
                 color: 'white',
                 padding: '14px',
                 fontSize: 16,
               }}
             >
-              📸 Capturar e corrigir
+              Capturar
             </button>
           </div>
         </section>
       )}
 
-      {mode === 'result' && (
-        <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {/* —— MARK (marcar respostas do aluno olhando a foto) —— */}
+      {mode === 'mark' && (
+        <section className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 12, flex: 1 }}>
           {capturedImage && (
             <img
               src={capturedImage}
-              alt="Prova capturada"
+              alt="Prova"
               style={{
                 width: '100%',
-                borderRadius: 12,
-                border: '1px solid #334155',
-                maxHeight: 220,
+                maxHeight: 160,
                 objectFit: 'contain',
+                borderRadius: 12,
                 background: '#000',
+                border: '1px solid #1e293b',
               }}
             />
           )}
 
-          {processing ? (
-            <div style={{ textAlign: 'center', padding: 32 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+            <p style={{ fontSize: 14, fontWeight: 600 }}>
+              {studentName.trim() || 'Aluno'} — marque as respostas
+            </p>
+            <span style={{ fontSize: 12, color: '#64748b' }}>
+              {answeredCount}/{numQuestions}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1, overflowY: 'auto' }}>
+            {gabarito.map((_, idx) => (
               <div
+                key={idx}
                 style={{
-                  width: 40,
-                  height: 40,
-                  border: '3px solid #334155',
-                  borderTopColor: '#38bdf8',
-                  borderRadius: '50%',
-                  margin: '0 auto 16px',
-                  animation: 'spin 0.8s linear infinite',
-                }}
-              />
-              <p style={{ color: '#94a3b8' }}>Analisando prova com IA...</p>
-              <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
-            </div>
-          ) : results ? (
-            <>
-              <div
-                style={{
-                  background: '#1e293b',
-                  borderRadius: 16,
-                  padding: 20,
-                  textAlign: 'center',
-                  border: '1px solid #334155',
+                  background: '#111827',
+                  borderRadius: 12,
+                  padding: '10px 12px',
+                  border: studentAnswers[idx]
+                    ? studentAnswers[idx] === gabarito[idx]
+                      ? '1px solid #166534'
+                      : '1px solid #7f1d1d'
+                    : '1px solid #1e293b',
                 }}
               >
-                {studentName && (
-                  <p style={{ color: '#94a3b8', fontSize: 14, marginBottom: 4 }}>
-                    {studentName}
-                  </p>
-                )}
-                <p style={{ fontSize: 42, fontWeight: 800, color: score >= 70 ? '#4ade80' : score >= 50 ? '#fbbf24' : '#f87171' }}>
-                  {score}%
-                </p>
-                <p style={{ color: '#94a3b8', fontSize: 14 }}>
-                  {results.filter((r) => r.isCorrect).length} de {results.length} corretas
-                </p>
+                <div style={{ fontSize: 12, color: '#64748b', marginBottom: 6 }}>Questão {idx + 1}</div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {LETTERS.map((l) => {
+                    const selected = studentAnswers[idx] === l;
+                    return (
+                      <button
+                        key={l}
+                        type="button"
+                        onClick={() => setStudentAnswer(idx, l)}
+                        style={{
+                          flex: 1,
+                          padding: '12px 0',
+                          fontSize: 16,
+                          fontWeight: 700,
+                          background: selected ? '#0ea5e9' : '#1e293b',
+                          color: selected ? '#0f172a' : '#e2e8f0',
+                          borderRadius: 10,
+                        }}
+                      >
+                        {l}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+            ))}
+          </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {results.map((r) => (
-                  <div
-                    key={r.number}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      background: r.isCorrect ? 'rgba(34, 197, 94, 0.12)' : 'rgba(248, 113, 113, 0.12)',
-                      border: `1px solid ${r.isCorrect ? '#166534' : '#7f1d1d'}`,
-                      borderRadius: 12,
-                      padding: '12px 14px',
-                    }}
-                  >
-                    <span style={{ fontWeight: 600 }}>Q{r.number}</span>
-                    <span style={{ fontSize: 14 }}>
-                      Aluno: <strong>{r.studentAnswer ?? '—'}</strong>
-                      {' · '}
-                      Gabarito: <strong>{r.correctAnswer}</strong>
-                    </span>
-                    <span style={{ fontSize: 18 }}>{r.isCorrect ? '✅' : '❌'}</span>
-                  </div>
-                ))}
-              </div>
-
-              <p style={{ fontSize: 12, color: '#64748b', textAlign: 'center' }}>
-                Versão demo: as respostas do aluno são simuladas. Em produção, a IA lê as marcações da foto.
-              </p>
-            </>
-          ) : null}
-
-          <button
-            onClick={reset}
-            style={{
-              background: '#334155',
-              color: '#e2e8f0',
-              padding: '14px',
-              marginTop: 8,
-            }}
-          >
-            Nova correção
-          </button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              onClick={() => {
+                setCapturedImage(null);
+                setMode('scan');
+                startCamera();
+              }}
+              style={{ flex: 1, background: '#1e293b', color: '#e2e8f0', padding: '14px' }}
+            >
+              Nova foto
+            </button>
+            <button
+              onClick={finish}
+              disabled={answeredCount === 0}
+              style={{
+                flex: 2,
+                background: 'linear-gradient(135deg, #0ea5e9, #0369a1)',
+                color: 'white',
+                padding: '14px',
+                fontSize: 16,
+              }}
+            >
+              Ver resultado
+            </button>
+          </div>
         </section>
       )}
 
-      <footer style={{ marginTop: 'auto', textAlign: 'center', padding: '12px 0', fontSize: 11, color: '#475569' }}>
-        Corretor de Provas IA · mobile-first
-      </footer>
+      {/* —— RESULT —— */}
+      {mode === 'result' && (
+        <section className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1 }}>
+          <div
+            style={{
+              background: '#111827',
+              borderRadius: 16,
+              padding: 24,
+              textAlign: 'center',
+              border: '1px solid #1e293b',
+            }}
+          >
+            <p style={{ color: '#94a3b8', fontSize: 14, marginBottom: 4 }}>
+              {studentName.trim() || 'Aluno'}
+            </p>
+            <p
+              style={{
+                fontSize: 48,
+                fontWeight: 800,
+                color: score >= 70 ? '#4ade80' : score >= 50 ? '#fbbf24' : '#f87171',
+                lineHeight: 1,
+              }}
+            >
+              {score}%
+            </p>
+            <p style={{ color: '#64748b', fontSize: 14, marginTop: 6 }}>
+              {correctCount} de {numQuestions} corretas
+            </p>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 280, overflowY: 'auto' }}>
+            {results.map((r) => (
+              <div
+                key={r.number}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  background: r.isCorrect ? 'rgba(34,197,94,0.1)' : 'rgba(248,113,113,0.1)',
+                  border: `1px solid ${r.isCorrect ? '#14532d' : '#7f1d1d'}`,
+                  borderRadius: 10,
+                  padding: '10px 12px',
+                  fontSize: 14,
+                }}
+              >
+                <span style={{ fontWeight: 600 }}>Q{r.number}</span>
+                <span>
+                  {r.student ?? '—'} → <strong>{r.correct}</strong>
+                </span>
+                <span>{r.isCorrect ? '✅' : '❌'}</span>
+              </div>
+            ))}
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, marginTop: 'auto' }}>
+            <button
+              onClick={() => {
+                stopCamera();
+                setMode('setup');
+              }}
+              style={{ flex: 1, background: '#1e293b', color: '#e2e8f0', padding: '14px' }}
+            >
+              Gabarito
+            </button>
+            <button
+              onClick={nextStudent}
+              style={{
+                flex: 2,
+                background: 'linear-gradient(135deg, #22c55e, #15803d)',
+                color: 'white',
+                padding: '14px',
+                fontSize: 16,
+              }}
+            >
+              Próximo aluno
+            </button>
+          </div>
+        </section>
+      )}
     </main>
   );
 }
