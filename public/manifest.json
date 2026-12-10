@@ -1,0 +1,10 @@
+{
+  "name": "Corretor de Provas IA",
+  "short_name": "CorretorIA",
+  "description": "Escaneie provas com a câmera e corrija automaticamente",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "orientation": "portrait"
+}
