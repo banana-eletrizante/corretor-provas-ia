@@ -3,53 +3,164 @@ import { NextRequest, NextResponse } from 'next/server';
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
-const MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
-const API_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
+const NVIDIA_URL = 'https://integrate.api.nvidia.com/v1/chat/completions';
+const NVIDIA_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
 type Body = {
-  image: string; // data URL or raw base64
+  image: string;
   numQuestions: number;
   letters?: string[];
 };
 
-function extractJsonArray(text: string): string[] | null {
+function collectText(message: any): string {
+  if (!message) return '';
+  const parts: string[] = [];
+  if (typeof message.content === 'string' && message.content.trim()) {
+    parts.push(message.content);
+  }
+  if (Array.isArray(message.content)) {
+    for (const p of message.content) {
+      if (typeof p === 'string') parts.push(p);
+      else if (p?.text) parts.push(p.text);
+    }
+  }
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content.trim()) {
+    parts.push(message.reasoning_content);
+  }
+  if (typeof message.reasoning === 'string') parts.push(message.reasoning);
+  return parts.join('\n');
+}
+
+function extractJsonArray(text: string, n: number): (string | null)[] | null {
   if (!text) return null;
-  // try fenced code block
-  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fence ? fence[1].trim() : text.trim();
 
-  // direct parse
-  try {
-    const parsed = JSON.parse(candidate);
-    if (Array.isArray(parsed)) return parsed.map((x) => String(x).toUpperCase());
-  } catch {}
-
-  // find first [...] array
-  const start = candidate.indexOf('[');
-  const end = candidate.lastIndexOf(']');
-  if (start >= 0 && end > start) {
+  // Prefer fenced ```json ... ```
+  const fences = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (const f of fences.reverse()) {
+    const inner = f[1].trim();
     try {
-      const parsed = JSON.parse(candidate.slice(start, end + 1));
-      if (Array.isArray(parsed)) return parsed.map((x) => String(x).toUpperCase());
+      const parsed = JSON.parse(inner);
+      if (Array.isArray(parsed)) return padArray(parsed, n);
     } catch {}
   }
+
+  // Any [...] that looks like answers
+  const arrays = [...text.matchAll(/\[[\s\S]*?\]/g)];
+  for (const a of arrays.reverse()) {
+    try {
+      const parsed = JSON.parse(a[0]);
+      if (Array.isArray(parsed) && parsed.length > 0) return padArray(parsed, n);
+    } catch {}
+  }
+
+  // Line patterns: 1. A | Q1: B | 1) C | Questão 1 - D
+  const map = new Map<number, string>();
+  const lineRe =
+    /(?:quest[aã]o\s*)?(\d{1,2})\s*[\):.\-–—]\s*(?:resposta\s*[:=]?\s*)?([A-Ea-e]|null|n\/?a|\?|-)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = lineRe.exec(text)) !== null) {
+    const num = parseInt(m[1], 10);
+    if (num >= 1 && num <= n) map.set(num, m[2]);
+  }
+  if (map.size > 0) {
+    const out: (string | null)[] = [];
+    for (let i = 1; i <= n; i++) out.push(map.get(i) ?? null);
+    return out;
+  }
+
+  // Compact: answers: A, C, null, B
+  const compact = text.match(
+    /(?:answers|respostas|array)\s*[:=]\s*([A-Ea-enull,\s"'\[\]]{3,})/i
+  );
+  if (compact) {
+    const tokens = compact[1]
+      .replace(/[\[\]"']/g, '')
+      .split(/[,\s]+/)
+      .filter(Boolean);
+    if (tokens.length >= Math.min(3, n)) return padArray(tokens, n);
+  }
+
   return null;
 }
 
-function normalizeLetter(v: string, allowed: string[]): string | null {
-  const s = (v || '').toString().trim().toUpperCase();
-  if (!s || s === '?' || s === 'NULL' || s === 'NONE' || s === '-' || s === 'N/A') return null;
-  // take first A-E char
+function padArray(arr: any[], n: number): (string | null)[] {
+  const out: (string | null)[] = [];
+  for (let i = 0; i < n; i++) {
+    out.push(i < arr.length ? String(arr[i]) : null);
+  }
+  return out;
+}
+
+function normalizeLetter(v: string | null, allowed: string[]): string | null {
+  if (v == null) return null;
+  const s = String(v).trim().toUpperCase();
+  if (!s || ['NULL', 'NONE', 'N/A', 'NA', '?', '-', 'BLANK', 'VAZIO', 'EM BRANCO'].includes(s)) {
+    return null;
+  }
   const m = s.match(/[A-E]/);
   if (!m) return null;
-  const letter = m[0];
-  return allowed.includes(letter) ? letter : null;
+  return allowed.includes(m[0]) ? m[0] : null;
+}
+
+async function callNvidia(image: string, numQuestions: number, letters: string[], key: string) {
+  const prompt = `You are reading a photographed multiple-choice exam.
+
+There are exactly ${numQuestions} questions (1..${numQuestions}).
+Valid answers: ${letters.join(', ')}.
+
+Look at the student's marks: filled bubbles, circled letters, underlined options, or handwritten A/B/C/D/E.
+
+IMPORTANT: Your FINAL output must be ONLY one JSON array with exactly ${numQuestions} items.
+Use null when blank or unreadable.
+Example: ["A","C",null,"B","E"]
+
+Do not write explanations after the JSON. Put the JSON array as the last thing you output.`;
+
+  const res = await fetch(NVIDIA_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${key}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      model: NVIDIA_MODEL,
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: prompt },
+            { type: 'image_url', image_url: { url: image } },
+          ],
+        },
+      ],
+      temperature: 0.05,
+      max_tokens: 2048,
+    }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data?.error?.message || data?.message || `NVIDIA HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+
+  const message = data?.choices?.[0]?.message || {};
+  const text = collectText(message);
+  const raw = extractJsonArray(text, numQuestions);
+
+  return {
+    text,
+    raw,
+    usage: data.usage || null,
+    model: NVIDIA_MODEL,
+  };
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const key = process.env.NVIDIA_API_KEY;
-    if (!key) {
+    const nvidiaKey = process.env.NVIDIA_API_KEY;
+    if (!nvidiaKey) {
       return NextResponse.json(
         { error: 'NVIDIA_API_KEY não configurada no servidor.' },
         { status: 500 }
@@ -64,93 +175,37 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Parâmetros inválidos.' }, { status: 400 });
     }
 
-    // ensure data URL
     if (!image.startsWith('data:')) {
       image = `data:image/jpeg;base64,${image}`;
     }
 
-    // size guard (~4MB base64 is already large for many VLMs)
-    if (image.length > 6_000_000) {
+    if (image.length > 7_000_000) {
       return NextResponse.json(
-        { error: 'Imagem muito grande. Tire a foto mais perto ou com menos resolução.' },
+        { error: 'Imagem muito grande. Aproxime a câmera da prova e recapture.' },
         { status: 400 }
       );
     }
 
-    const prompt = `You are grading a multiple-choice exam paper photographed by a phone.
+    const result = await callNvidia(image, numQuestions, letters, nvidiaKey);
 
-Task: Look at the image and read which option the student selected for each question.
-There are exactly ${numQuestions} questions, numbered 1 to ${numQuestions}.
-Possible answers are only: ${letters.join(', ')}.
-
-Rules:
-- Detect filled bubbles, circled letters, or written letters (A/B/C/D/E).
-- If a question is blank or unreadable, use null for that item.
-- Return ONLY a JSON array of length ${numQuestions}, no markdown, no explanation.
-- Example for 5 questions: ["A","C",null,"B","E"]
-
-Output format: a single JSON array with ${numQuestions} elements.`;
-
-    const res = await fetch(API_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        messages: [
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: prompt },
-              { type: 'image_url', image_url: { url: image } },
-            ],
-          },
-        ],
-        temperature: 0.1,
-        max_tokens: 1024,
-      }),
-    });
-
-    const data = await res.json().catch(() => ({}));
-
-    if (!res.ok) {
-      const msg =
-        data?.error?.message ||
-        data?.message ||
-        `Erro da API NVIDIA (${res.status})`;
-      return NextResponse.json({ error: msg }, { status: 502 });
-    }
-
-    const message = data?.choices?.[0]?.message || {};
-    const text =
-      message.content ||
-      message.reasoning_content ||
-      data?.choices?.[0]?.text ||
-      '';
-
-    const raw = extractJsonArray(String(text));
-    if (!raw) {
+    if (!result.raw) {
       return NextResponse.json(
         {
-          error: 'Não foi possível interpretar a resposta do modelo.',
-          raw: String(text).slice(0, 500),
+          error:
+            'A IA não retornou o gabarito em formato legível. Tente uma foto mais nítida e de frente, ou marque manualmente.',
+          hint: 'Enquadre só a área das alternativas, com boa luz.',
+          raw: (result.text || '').slice(0, 400),
         },
         { status: 502 }
       );
     }
 
-    const answers: (string | null)[] = [];
-    for (let i = 0; i < numQuestions; i++) {
-      answers.push(normalizeLetter(raw[i] ?? '', letters));
-    }
+    const answers = result.raw.map((v) => normalizeLetter(v, letters));
 
     return NextResponse.json({
       answers,
-      model: MODEL,
-      usage: data.usage || null,
+      model: result.model,
+      usage: result.usage,
     });
   } catch (e: any) {
     console.error(e);
